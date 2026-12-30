@@ -91,7 +91,7 @@ public final class AgentRelay: @unchecked Sendable {
                 "protocolVersion": Self.versions.contains(asked) ? asked : Self.versions[0],
                 "capabilities": ["tools": [String: Any]()],
                 "serverInfo": [
-                    "name": "skyfall", "title": "Skyfall",
+                    "name": "freefall", "title": "Freefall",
                     "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev",
                 ],
                 "instructions": Self.instructions,
@@ -245,7 +245,28 @@ public final class AgentRelay: @unchecked Sendable {
                 ["app": ["type": "string", "description": "Name of a running app, such as \"Notes\"."]],
                 readOnly: true
             ),
-            tool("stop", "Stop", "Stop the step Skyfall is doing for a coding agent.", readOnly: false),
+            tool("stop", "Stop", "Stop the step Freefall is doing for a coding agent.", readOnly: false),
+            tool(
+                "say", "Show thought card",
+                "Display a short raw thought on Freefall's floating thought bubble card (silent, capture-visible).",
+                [
+                    "text": ["type": "string", "description": "Short thought string to display on screen."],
+                    "duration": ["type": "number", "description": "Seconds to keep the thought card visible."],
+                ],
+                required: ["text"], readOnly: true
+            ),
+            tool(
+                "status", "Update corner HUD status",
+                "Update Freefall's compact corner status bar (AWAKE, SLEEPING, DREAMING, THINKING, STUCK).",
+                [
+                    "state": ["type": "string", "description": "AWAKE, SLEEPING, DREAMING, THINKING, or STUCK."],
+                    "goal": ["type": "string", "description": "Short current mini-goal."],
+                    "step": ["type": "integer", "description": "Current autonomous step number."],
+                    "day": ["type": "string", "description": "Elapsed day label such as DAY 1."],
+                    "crashes": ["type": "integer", "description": "Cumulative crash count."],
+                ],
+                required: ["state"], readOnly: true
+            ),
         ]
     }
 
@@ -274,6 +295,12 @@ public final class AgentRelay: @unchecked Sendable {
         call.amount = arguments["amount"] as? Int
         call.url = arguments["url"] as? String
         call.lines = arguments["lines"] as? [[[Double]]]
+        call.state = arguments["state"] as? String
+        call.goal = arguments["goal"] as? String
+        call.step = arguments["step"] as? Int
+        call.day = arguments["day"] as? String
+        call.crashes = arguments["crashes"] as? Int
+        call.duration = arguments["duration"] as? Double
         running[key] = connection
         lock.unlock()
         // `stop` and a cancellation must be heard while a task runs.

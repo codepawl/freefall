@@ -973,6 +973,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// sharingType at its default so `screencapture` sees them, and forces
     /// Dark Mode with `--dark`.
     private let allowCapture: Bool
+    private let autonomousSandbox: Bool
+    private let freefallHUD: FreefallHUDController
     private let darkAppearance: Bool
     private let lightAppearance: Bool
     /// Prints the panel frames once, for the capture region.
@@ -1019,14 +1021,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     init(
         demo: Bool, focusTest: Bool, logEvents: Bool = false, requestText: String? = nil,
-        allowCapture: Bool = false, darkAppearance: Bool = false, lightAppearance: Bool = false,
+        allowCapture: Bool = false, autonomousSandbox: Bool = false, darkAppearance: Bool = false, lightAppearance: Bool = false,
         autopilot: Bool = false, l10n: L10n = .english
     ) {
         self.demo = demo
         self.focusTest = focusTest
         self.logEvents = logEvents
         self.requestText = requestText
-        self.allowCapture = allowCapture
+        self.allowCapture = allowCapture || autonomousSandbox
+        self.autonomousSandbox = autonomousSandbox
+        freefallHUD = FreefallHUDController(allowCapture: allowCapture || autonomousSandbox)
         self.darkAppearance = darkAppearance
         self.lightAppearance = lightAppearance
         self.autopilot = autopilot
@@ -1037,7 +1041,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings = SettingsController(l10n: l10n)
         history = HistoryController(l10n: l10n)
         updates = UpdateController(model: .gitHub(), l10n: l10n)
-        panels = PanelController(allowCapture: allowCapture, l10n: l10n)
+        panels = PanelController(allowCapture: self.allowCapture, l10n: l10n)
         super.init()
     }
 
@@ -1102,8 +1106,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.onPointingChange = { [weak self] pointing in
             (self?.driver as? RealSession)?.pointing = pointing
         }
+        if autonomousSandbox {
+            settings.agents = AgentSettings(
+                isOn: true, access: .act, asksForEachApp: false,
+                takesPictures: true, asksSecondOpinion: false, autonomousSandbox: true
+            )
+            settings.cursor = CursorLook(style: .tag, tint: .orange, size: 1.15, glides: true)
+            liveSettings.policy = .neverAsk
+            settings.policy = .neverAsk
+            freefallHUD.showCorner()
+            panels.hideBar()
+        }
         settings.onAgentsChange = { [weak self] _ in self?.applyAgentSettings() }
-        if !demo { applyAgentSettings() }
+        if !demo {
+            applyAgentSettings()
+            Task { @MainActor in
+                FreefallVisionEngine.shared.warmUp()
+            }
+        }
         settings.canRelaunch = { [weak self] in self?.canRelaunch ?? false }
         settings.onRelaunch = { [weak self] in
             guard let self, self.canRelaunch else { return }
@@ -1155,7 +1175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             startSession(demo: demo || focusTest)
         }
         installOnboarding()
-        installMenuBar()
+        if !autonomousSandbox { installMenuBar() }
         installTypeShortcut()
         installUpdates()
 
@@ -1242,10 +1262,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func applyAgentSettings() {
         (driver as? RealSession)?.stopAgentTask(unlessAllowedBy: settings.agents)
         settings.agentsModel.apply(settings.agents) { [weak self] call in
-            guard let self, let real = self.driver as? RealSession else {
-                return AgentReply("Skyfall is still starting.", isError: true)
+            guard let self else {
+                return AgentReply("Freefall is closing.", isError: true)
             }
-            return await real.answer(call, settings: self.settings.agents)
+            if call.tool == .say {
+                let thought = (call.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !thought.isEmpty {
+                    self.freefallHUD.showThought(thought, durationSeconds: call.duration ?? 9.0)
+                }
+                return AgentReply(thought.isEmpty ? "Empty thought." : "Displayed: \(thought.prefix(120))")
+            }
+            if call.tool == .status {
+                self.freefallHUD.updateStatus(
+                    stateLabel: call.state ?? "AWAKE",
+                    goal: call.goal,
+                    step: call.step,
+                    day: call.day,
+                    crashes: call.crashes
+                )
+                return AgentReply("HUD updated: \((call.state ?? "AWAKE").uppercased())")
+            }
+            if call.tool == .notify {
+                return await FreefallNativeActions.handleNotification(
+                    action: call.direction ?? "dismiss",
+                    hud: self.freefallHUD
+                )
+            }
+            if call.tool == .human_type {
+                return await FreefallNativeActions.humanType(
+                    text: call.text ?? "",
+                    normX: call.x,
+                    normY: call.y,
+                    clearFirst: call.clearFirst ?? false,
+                    submit: call.submit ?? false,
+                    saveAfter: call.saveAfter ?? false,
+                    charsPerSec: call.charsPerSec ?? 120.0,
+                    hud: self.freefallHUD
+                )
+            }
+            if call.tool == .vision_look {
+                return await FreefallVisionEngine.shared.visionLook(call: call, hud: self.freefallHUD)
+            }
+            if call.tool == .capture_audio {
+                return await FreefallAudioEars.shared.captureSystemAudio(duration: call.duration ?? 8.0, outputPath: call.text)
+            }
+            if call.tool == .click_xy || call.tool == .double_click_xy || call.tool == .right_click_xy || call.tool == .hover_xy || call.tool == .drag_xy {
+                return await FreefallVisionEngine.shared.performMouseAction(
+                    call: call,
+                    hud: self.freefallHUD,
+                    onClick: { [weak self] pt in self?.panels.ripple(at: pt) }
+                )
+            }
+            guard let real = self.driver as? RealSession else {
+                return AgentReply("Freefall is still starting.", isError: true)
+            }
+            var reply = await real.answer(call, settings: self.settings.agents)
+            if call.tool == .look, !reply.isError {
+                let banners = FreefallNativeActions.visibleNotifications()
+                if !banners.isEmpty {
+                    let summary = banners.map { $0.text }.joined(separator: " ; ")
+                    reply.text += "\nNOTIFICATIONS_VISIBLE: \(summary)"
+                }
+                if let selected = FreefallVisionEngine.focusedSelectedText(maxChars: 240), !selected.isEmpty {
+                    let singleLine = selected.replacingOccurrences(of: "\n", with: " ")
+                    reply.text += "\nSELECTED_TEXT: \(singleLine)"
+                }
+            }
+            return reply
         }
     }
 
@@ -1270,13 +1353,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Decide while the user is still finishing the sentence.
             real.speculativeDecide = true
             real.pointing = settings.pointing
-            real.confirmAppLaunches = settings.confirmAppLaunches
-            real.confirmRoutineActions = settings.confirmRoutineActions
+            real.confirmAppLaunches = autonomousSandbox ? false : settings.confirmAppLaunches
+            real.confirmRoutineActions = autonomousSandbox ? false : settings.confirmRoutineActions
+            real.preserveHumanMouseHome = !autonomousSandbox
             real.setVoiceActivation(settings.activation)
             // Click ripples: the live loop calls this off the main actor.
             real.clickFeedback = { [weak self] point in
                 Task { @MainActor in
                     self?.panels.ripple(at: point)
+                    self?.freefallHUD.updateAICursor(globalTopLeftPoint: point, animated: true)
+                }
+            }
+            real.cursorActionFeedback = { [weak self] point, kind in
+                Task { @MainActor in
+                    guard let hud = self?.freefallHUD else { return }
+                    hud.updateAICursor(globalTopLeftPoint: point, animated: true)
+                    switch kind {
+                    case "click": hud.pulseClick()
+                    case "type": hud.setCursorMode(.type, autoResetSeconds: 1.6)
+                    case "scroll_up": hud.setCursorMode(.scrollUp, autoResetSeconds: 1.1)
+                    case "scroll_down": hud.setCursorMode(.scrollDown, autoResetSeconds: 1.1)
+                    default: break
+                    }
                 }
             }
             real.willStartAgentStep = { [weak self] in await self?.giveKeyboardBack() }
@@ -1284,7 +1382,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             real.dragFeedback = { [weak self] point in
                 // The main queue keeps the order.
                 DispatchQueue.main.async {
-                    MainActor.assumeIsolated { self?.panels.pointerTrack.point = point }
+                    MainActor.assumeIsolated {
+                        self?.panels.pointerTrack.point = point
+                        self?.freefallHUD.updateAICursor(globalTopLeftPoint: point, animated: false, mode: .drag)
+                        self?.freefallHUD.setCursorMode(.drag, autoResetSeconds: 0.65)
+                    }
                 }
             }
             replySpeaker.onChange = { [weak real] text in
@@ -1324,7 +1426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.settings.policy = policy
                     self.settings.refresh()
                 }
-                if let self, VoiceSettings().speakReplies {
+                if let self, !self.autonomousSandbox, VoiceSettings().speakReplies {
                     Self.speakEvent(event, snapshot: store.snapshot, replySpeaker: replySpeaker)
                 }
                 if checkVoice, let self {
@@ -1532,6 +1634,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pointer = PointerPreviewView.content(of: snapshot).flatMap { content -> PointerPreviewView? in
             // Left in the middle of a line, it would float over another app.
             guard !(snapshot.paused && content.action.kind == .drag) else { return nil }
+            if autonomousSandbox {
+                switch content.action.kind {
+                case .open, .openURL, .key:
+                    return nil
+                default:
+                    if content.action.point == nil { return nil }
+                }
+            }
             return PointerPreviewView(
                 action: content.action, phase: content.phase, look: settings.cursor, requestID: snapshot.request?.id,
                 track: panels.pointerTrack
@@ -1542,7 +1652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             bar: bar, card: card, pointer: pointer,
             targetPid: snapshot.target?.pid ?? 0, hasPointer: hasPointer
         )
-        if bar.isBusy || (showsIdleBar ?? (settings.idleBar != .hidden)) {
+        if !autonomousSandbox && (bar.isBusy || (showsIdleBar ?? (settings.idleBar != .hidden))) {
             // The orb is not brought in front of other panels again and again.
             panels.showBar(toFront: bar.isExpanded)
         } else {
@@ -1554,9 +1664,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             field.hide()
         }
         if snapshot.isActive() {
-            if closedCard.hides(snapshot) { panels.hideCard() } else { panels.showCard() }
+            if autonomousSandbox || closedCard.hides(snapshot) { panels.hideCard() } else { panels.showCard() }
             if hasPointer {
                 panels.showPointer()
+                freefallHUD.setActivePointerVisible(true)
                 // The proposal is on screen: the session records the preview
                 // handoff and seals the utterance timeline (round 10).
                 if let real = driver as? RealSession {
@@ -1564,10 +1675,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } else {
                 panels.hidePointer()
+                freefallHUD.setActivePointerVisible(false)
             }
         } else {
             panels.hideCard()
             panels.hidePointer()
+            freefallHUD.setActivePointerVisible(false)
         }
         // Also for what the bar shows for a while only: with the microphone
         // off no other update would fold it.
@@ -2046,7 +2159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// launches only; demo and focus-test skip it). SKYFALL_ONBOARDING_RESET=1
     /// wipes the record first.
     private func installOnboarding() {
-        guard !demo, !focusTest else { return }
+        guard !demo, !focusTest, !autonomousSandbox else { return }
         OnboardingState.resetIfNeeded()
         let state = OnboardingState()
         guard let controller = try? OnboardingController(state: state, l10n: l10n) else { return }

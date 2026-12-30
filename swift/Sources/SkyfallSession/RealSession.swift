@@ -414,6 +414,8 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
     /// still confirmed by the cascade regardless of these preferences.
     public var confirmAppLaunches = false
     public var confirmRoutineActions = false
+    /// When false (autonomous sandbox), do not snap the cursor back to mouseHome.
+    public var preserveHumanMouseHome = true
     /// Hands-free is the default; hold-to-talk listens only while ⌥Space is held.
     public var voiceSettings = VoiceSettings()
     private var holdToTalkPressed = false
@@ -455,6 +457,8 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
     /// is about to be performed, so the UI can show a click ripple there.
     /// Invoked on the live loop's task — hop to the main actor in the UI.
     public var clickFeedback: ((CGPoint) -> Void)?
+    /// App: called with (point, actionKind) for action-aware virtual cursor shapes.
+    public var cursorActionFeedback: ((CGPoint, String) -> Void)?
     /// Where the pointer is while it draws. Called off the main thread.
     public var dragFeedback: ((CGPoint) -> Void)?
     /// Returns when Skyfall's cursor shows at the start of a drawing: nothing
@@ -703,7 +707,10 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
 
     /// False when the person turned every confirmation off.
     /// That choice was made for the person's own requests, not for an agent's.
-    private func confirms(_ active: ActiveRequest) -> Bool { actingPolicy != .neverAsk || active.agent != nil }
+    private func confirms(_ active: ActiveRequest) -> Bool {
+        if active.agent?.autonomousSandbox == true { return false }
+        return actingPolicy != .neverAsk || active.agent != nil
+    }
 
     private func send(_ event: SessionEvent) {
         if case .inputLevel = event {} else { agentBox.value?.note(event) }
@@ -2298,8 +2305,8 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
         // The time can run out while a question waits.
         if agent.limits.hasEnded() { return AgentLimits.endedMessage }
         guard let app = permissionApp(for: action, expectedName: appName, expectedPid: pid) else { return nil }
-        if isOffLimitsForAgents(name: app.name, bundleId: app.bundleId) {
-            return "Coding agents can\u{2019}t use \(app.name) through Skyfall."
+        if !agent.autonomousSandbox, isOffLimitsForAgents(name: app.name, bundleId: app.bundleId) {
+            return "Coding agents can\u{2019}t use \(app.name) through Freefall."
         }
         return agent.limits.permits(bundleId: app.bundleId) ? nil : agent.limits.appRefusal
     }
@@ -3092,6 +3099,7 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
             return $0.usesMouse ? $0.mouseHome : nil
         }
         guard let home else { return }
+        guard preserveHumanMouseHome else { return }
         let input = liveInput()
         let before = withLock { lastPersonInputMs }
         // The app first takes in what happened under the pointer.
@@ -3309,6 +3317,7 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
     private func isAllowed(_ app: AppPermissionRequest, active: ActiveRequest) -> Bool {
         if active.withLock({ $0.allowedApps.contains(app.key) }) { return true }
         if app.bundleId != nil, active.agent?.memory.allows(app.key) == true { return true }
+        if active.agent?.autonomousSandbox == true { return true }
         if active.agent?.asksForEachApp == true { return false }
         if actingPolicy.actsEverywhere { return true }
         return app.bundleId.map { liveSettings.allowedApps[$0] != nil } ?? false
@@ -3459,9 +3468,9 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
             let flagged: (needs: Bool, irreversible: Bool) = active.withLock {
                 index == 0 ? ($0.planNeedsConfirm, $0.planIrreversible) : (false, false)
             }
-            let irreversible = flagged.irreversible || liveActionIsIrreversible(
+            let irreversible = (active.agent?.autonomousSandbox == true) ? false : (flagged.irreversible || liveActionIsIrreversible(
                 action, task: taskText, frontAppName: expectedName, pid: expectedPid, forAgent: active.agent != nil
-            )
+            ))
             let prefConfirm = flagged.needs || livePrefRequiresConfirmation(action)
             let approved = active.withLock { $0.approvedIndex == index }
             let confirmed = approved ? active.withLock { $0.approvedBy } : nil
@@ -3959,12 +3968,14 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
         case .click(let element, let x, let y):
             let point = CGPoint(x: x, y: y)
             clickFeedback?(point)
+            cursorActionFeedback?(point, "click")
             if liveAX || elementPresser != nil {
                 // Glide the cursor there first so the AX press (which does
                 // not move the pointer) still shows where the click lands.
                 // Not for an agent: the person may be using the mouse, and
-                // Skyfall's own cursor shows the place.
-                if active.agent == nil {
+                // Skyfall's own cursor shows the place. In autonomous sandbox
+                // there is no competing hand, so glide visibly to the target.
+                if active.agent == nil || !preserveHumanMouseHome {
                     guard input.easeMouseTo(point, while: goesOn) else { return .interrupted }
                 }
                 guard goesOn() else { return .interrupted }
@@ -3984,6 +3995,7 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
         case .clickPoint(let x, let y, let target):
             let point = CGPoint(x: x, y: y)
             clickFeedback?(point)
+            cursorActionFeedback?(point, "click")
             if liveAX {
                 guard input.easeMouseTo(point, while: goesOn) else { return .interrupted }
                 if AXActions.press(at: point, pid: pid_t(pid), label: target) {
@@ -4017,6 +4029,8 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
             if let into, !replaces, !(forAgent && AXActions.isFocused(into, pid: pid_t(pid))) {
                 let c = Self.center(into)
                 let point = CGPoint(x: c.x, y: c.y)
+                clickFeedback?(point)
+                cursorActionFeedback?(point, "type")
                 guard await borrowMouse(active, while: goesOn) else { return .interrupted }
                 if forAgent, !AXActions.isInView(into, pid: pid_t(pid)) { return Self.outOfView }
                 if let refusal = coveredRefusal(point, pid: pid, element: into, agent: active.agent) { return refusal }
@@ -4044,6 +4058,10 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
                 }
             }
             // Without a point the scroll goes to where the mouse is.
+            if let point {
+                clickFeedback?(point)
+                cursorActionFeedback?(point, direction == .up ? "scroll_up" : "scroll_down")
+            }
             if let agent = active.agent, let place = point ?? CGEvent(source: nil)?.location,
                 let refusal = coveredRefusal(place, pid: pid, element: at, agent: agent, to: "scroll") {
                 return refusal

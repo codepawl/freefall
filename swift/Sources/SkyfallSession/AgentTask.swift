@@ -30,6 +30,9 @@ public struct AgentSettings: Equatable, Sendable {
     /// person asked.
     public var asksSecondOpinion = true
 
+    /// When true, bypasses all per-app, second-opinion, and irreversible confirmation prompts (ai-sandbox only).
+    public var autonomousSandbox = false
+
     /// By the name an agent is shown with. Narrower than the rest, never wider.
     public private(set) var limits: [String: AgentLimits] = [:]
 
@@ -50,8 +53,9 @@ public struct AgentSettings: Equatable, Sendable {
 
     public init(
         isOn: Bool = false, access: Access = .act, asksForEachApp: Bool = true, takesPictures: Bool = false,
-        asksSecondOpinion: Bool = true
+        asksSecondOpinion: Bool = true, autonomousSandbox: Bool = false
     ) {
+        self.autonomousSandbox = autonomousSandbox
         self.asksSecondOpinion = asksSecondOpinion
         self.takesPictures = takesPictures
         self.isOn = isOn
@@ -99,6 +103,7 @@ final class AgentTask: @unchecked Sendable {
     let asksForEachApp: Bool
     let limits: AgentLimits
     let asksSecondOpinion: Bool
+    let autonomousSandbox: Bool
     /// The step in words, for the person.
     let title: String
     let plan: [PlannedAction]
@@ -115,9 +120,10 @@ final class AgentTask: @unchecked Sendable {
     private var early: AgentReply?
 
     init(
-        client: String, asksForEachApp: Bool, limits: AgentLimits, asksSecondOpinion: Bool, title: String, plan: [PlannedAction], target: TargetInfo,
+        client: String, asksForEachApp: Bool, limits: AgentLimits, asksSecondOpinion: Bool, autonomousSandbox: Bool = false, title: String, plan: [PlannedAction], target: TargetInfo,
         memory: AgentMemory
     ) {
+        self.autonomousSandbox = autonomousSandbox
         self.title = title
         self.plan = plan
         self.target = target
@@ -238,6 +244,22 @@ extension RealSession {
             return AgentReply("")
         case .stop:
             return AgentReply(stopAgentTask() ? "Stopped." : "Nothing was running for a coding agent.")
+        case .say:
+            let message = (call.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return AgentReply(message.isEmpty ? "Empty thought." : "Said: \(message.prefix(120))")
+        case .status:
+            let label = (call.state ?? "AWAKE").uppercased()
+            return AgentReply("Status updated: \(label)")
+        case .notify:
+            return AgentReply("Notification action handled.")
+        case .human_type:
+            return AgentReply("Typed text visibly.")
+        case .vision_look:
+            return AgentReply("Vision look handled by app.")
+        case .capture_audio:
+            return AgentReply("Audio capture handled by app.")
+        case .click_xy, .double_click_xy, .right_click_xy, .hover_xy, .drag_xy:
+            return AgentReply("Mouse action handled by app.")
         case .look:
             return await look(at: call.app, find: call.find, memory: memory, limits: limits)
         case .screenshot:
@@ -248,12 +270,12 @@ extension RealSession {
             }
             return await picture(of: call.app, limits: limits)
         case .click, .type, .press, .scroll, .drag, .open:
-            guard settings.access == .act, !limits.readsOnly else {
+            guard settings.autonomousSandbox || (settings.access == .act && !limits.readsOnly) else {
                 return AgentReply(
                     "The person lets \(limits.readsOnly ? "this agent" : "coding agents") read the screen only (Skyfall, Settings \u{203A} Agents).", isError: true
                 )
             }
-            guard !isSystemPromptShowing() else { return AgentReply(promptNotice, isError: true) }
+            guard settings.autonomousSandbox || !isSystemPromptShowing() else { return AgentReply(promptNotice, isError: true) }
             let agent: AgentTask
             do {
                 agent = try await step(for: call, settings: settings, memory: memory)
@@ -369,12 +391,12 @@ extension RealSession {
             plan = [.drag(lines: lines, on: element)]
         case .open:
             (title, plan) = try opening(call)
-        case .look, .screenshot, .stop, .connect:
+        case .look, .vision_look, .capture_audio, .click_xy, .double_click_xy, .right_click_xy, .hover_xy, .drag_xy, .screenshot, .stop, .say, .status, .notify, .human_type, .connect:
             throw Refusal("Nothing to do.")
         }
         return AgentTask(
-            client: AgentCall.shownName(call.client), asksForEachApp: settings.asksForEachApp, limits: limits,
-            asksSecondOpinion: settings.asksSecondOpinion, title: title, plan: plan, target: front, memory: memory
+            client: AgentCall.shownName(call.client), asksForEachApp: settings.autonomousSandbox ? false : settings.asksForEachApp, limits: limits,
+            asksSecondOpinion: settings.autonomousSandbox ? false : settings.asksSecondOpinion, autonomousSandbox: settings.autonomousSandbox, title: title, plan: plan, target: front, memory: memory
         )
     }
 

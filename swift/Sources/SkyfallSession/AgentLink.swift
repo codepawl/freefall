@@ -16,7 +16,7 @@ import Foundation
 /// One tool call, as it goes over the socket.
 public struct AgentCall: Codable, Sendable, Equatable {
     /// `connect` is the relay's own and no tool an agent can call.
-    public enum Tool: String, Codable, Sendable { case look, click, type, press, scroll, drag, open, screenshot, stop, connect }
+    public enum Tool: String, Codable, Sendable { case look, vision_look, capture_audio, click, click_xy, double_click_xy, right_click_xy, hover_xy, drag_xy, type, press, scroll, drag, open, screenshot, stop, say, status, notify, human_type, connect }
 
     public var tool: Tool
     /// What the agent calls itself. Shown to the person; proves nothing.
@@ -39,6 +39,28 @@ public struct AgentCall: Codable, Sendable, Equatable {
     public var session: String?
     /// The folder the agent works in, to tell two of them apart.
     public var folder: String?
+    /// HUD state for `status` tool (AWAKE, SLEEPING, DREAMING, THINKING, STUCK).
+    public var state: String?
+    /// Active mini-goal displayed in corner HUD.
+    public var goal: String?
+    /// Step number displayed in corner HUD.
+    public var step: Int?
+    /// Elapsed day label displayed in corner HUD (e.g. "DAY 1").
+    public var day: String?
+    /// Crash counter displayed in corner HUD.
+    public var crashes: Int?
+    /// Optional thought bubble display duration in seconds for `say`.
+    public var duration: Double?
+    /// Normalized screen target (0..1) and options for `human_type`.
+    public var x: Double?
+    public var y: Double?
+    public var x2: Double?
+    public var y2: Double?
+    public var zoomX: Double?
+    public var zoomY: Double?
+    public var clearFirst: Bool?
+    public var saveAfter: Bool?
+    public var charsPerSec: Double?
 
     public init(
         tool: Tool, client: String, app: String? = nil, find: String? = nil,
@@ -85,8 +107,11 @@ public enum AgentSocket {
     static let replyLimit = 1 << 23
 
     public static func defaultURL() -> URL {
-        URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent("Library/Application Support/Skyfall/agents.sock")
+        if let custom = ProcessInfo.processInfo.environment["FREEFALL_SOCKET"], !custom.isEmpty {
+            return URL(fileURLWithPath: custom)
+        }
+        return URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Library/Application Support/Freefall/agents.sock")
     }
 
     static func open() -> Int32? {

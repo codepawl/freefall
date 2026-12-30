@@ -81,6 +81,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Skyfall-dmg
+          retention-days: 1
           path: |
             build/Skyfall-*.dmg
             build/Skyfall-*.dmg.sha256

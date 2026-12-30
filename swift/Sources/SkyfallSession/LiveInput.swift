@@ -137,9 +137,8 @@ public final class CGEventPoster: InputPosting, @unchecked Sendable {
 
     public func keyUp(_ combo: KeyCombo) {
         guard let code = KeyCodes.keyCode(for: combo.key) else { return }
-        let flags = KeyCodes.flags(for: combo)
         let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
-        event?.flags = flags
+        event?.flags = []
         tag(event)
         event?.post(tap: .cghidEventTap)
     }
@@ -149,10 +148,12 @@ public final class CGEventPoster: InputPosting, @unchecked Sendable {
         for chunk in text.chunkedForUnicodeEvents() {
             let units = Array(chunk.utf16)
             let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true)
+            down?.flags = []
             down?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
             tag(down)
             down?.post(tap: .cghidEventTap)
             let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+            up?.flags = []
             up?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
             tag(up)
             up?.post(tap: .cghidEventTap)
@@ -206,28 +207,53 @@ public final class CGEventPoster: InputPosting, @unchecked Sendable {
     }
 
     public func scroll(direction: Direction, amount: Int, at point: CGPoint?) {
-        if let point { mouseMove(to: point) }
-        // Use .pixel units — modern apps (Calendar, Safari, etc.) often
-        // ignore .line scroll events. One unit pages ~half the height of the
-        // window being scrolled, so a single "scroll down" moves about half a
-        // page instead of a couple of pixels.
-        // Use a combined-session source: some apps reject scroll events
-        // from .privateState sources.
+        if let point {
+            let start = CGEvent(source: nil)?.location ?? lock.withLock { lastMouse }
+            let dist = hypot(point.x - start.x, point.y - start.y)
+            if dist > 6 {
+                let moveSteps = 10
+                for step in 1...moveSteps {
+                    let progress = CGFloat(step) / CGFloat(moveSteps)
+                    let eased = progress * progress * (3.0 - 2.0 * progress)
+                    mouseMove(to: CGPoint(
+                        x: start.x + (point.x - start.x) * eased,
+                        y: start.y + (point.y - start.y) * eased
+                    ))
+                    if step < moveSteps { Thread.sleep(forTimeInterval: 0.014) }
+                }
+            }
+        }
+        // Smooth trackpad-style scrolling: spread readable pixel movement across
+        // 20 sin-weighted micro-events (~320ms) instead of teleporting straight to the bottom.
         let scrollSource = CGEventSource(stateID: .combinedSessionState) ?? source
-        let delta = Int32(max(1, abs(amount)) * Self.scrollPagePixels())
-        let wheel = direction == .up ? delta : -delta
-        let event = CGEvent(
-            scrollWheelEvent2Source: scrollSource, units: .pixel, wheelCount: 1,
-            wheel1: wheel, wheel2: 0, wheel3: 0
-        )
-        // The window server routes a scroll by the event's own location,
-        // which defaults to the cursor position at creation - before the
-        // mouse move just posted has landed. Without this, a scroll asked
-        // for while the pointer rests elsewhere (the usual case for a voice
-        // request) goes to whatever is under the old pointer position.
-        if let point { event?.location = point }
-        tag(event)
-        event?.post(tap: .cghidEventTap)
+        let totalPixels = min(900, max(1, abs(amount)) * 115)
+        let sign: Int32 = direction == .up ? 1 : -1
+        let ticks = 20
+        var weights: [Double] = []
+        var weightSum = 0.0
+        for index in 0..<ticks {
+            let weight = sin(.pi * (Double(index) + 0.5) / Double(ticks))
+            weights.append(weight)
+            weightSum += weight
+        }
+        var sentPixels = 0
+        for index in 0..<ticks {
+            let rawStep: Int
+            if index == ticks - 1 {
+                rawStep = max(1, totalPixels - sentPixels)
+            } else {
+                rawStep = max(1, Int((Double(totalPixels) * weights[index] / weightSum).rounded()))
+            }
+            sentPixels += rawStep
+            let event = CGEvent(
+                scrollWheelEvent2Source: scrollSource, units: .pixel, wheelCount: 1,
+                wheel1: sign * Int32(rawStep), wheel2: 0, wheel3: 0
+            )
+            if let point { event?.location = point }
+            tag(event)
+            event?.post(tap: .cghidEventTap)
+            if index < ticks - 1 { Thread.sleep(forTimeInterval: 0.016) }
+        }
     }
 
     /// Pixels per scroll unit: 50% of the frontmost window's height, falling
@@ -587,21 +613,26 @@ public final class LiveInputController: @unchecked Sendable {
             poster.mouseMove(to: point)
             return goesOn()
         }
-        let from = lock.withLock { lastMousePoint }
+        let from = CGEvent(source: nil)?.location ?? lock.withLock { lastMousePoint }
         let distance = hypot(point.x - from.x, point.y - from.y)
         guard distance > 4 else {
             lock.withLock { lastMousePoint = point }
             return goesOn()
         }
-        let steps = 5
+        let steps = max(12, min(22, Int(distance / 32.0)))
+        let perpX = -(point.y - from.y) / distance
+        let perpY = (point.x - from.x) / distance
+        let arcAmp = min(8.0, distance * 0.03)
         for step in 1...steps {
             guard goesOn() else { return false }
             let t = CGFloat(step) / CGFloat(steps)
+            let eased = t * t * (3.0 - 2.0 * t)
+            let arc = CGFloat(sin(.pi * Double(t))) * arcAmp
             poster.mouseMove(to: CGPoint(
-                x: from.x + (point.x - from.x) * t,
-                y: from.y + (point.y - from.y) * t
+                x: from.x + (point.x - from.x) * eased + perpX * arc,
+                y: from.y + (point.y - from.y) * eased + perpY * arc
             ))
-            if step < steps { Thread.sleep(forTimeInterval: 0.02) }
+            if step < steps { Thread.sleep(forTimeInterval: 0.015) }
         }
         lock.withLock { lastMousePoint = point }
         return goesOn()

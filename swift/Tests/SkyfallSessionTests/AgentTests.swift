@@ -66,7 +66,7 @@ private func call(_ id: Int, _ tool: String, _ arguments: String = "{}") -> Stri
     @Test("There is a tool to read, one to act and one to stop, and none to approve")
     func tools() {
         #expect(AgentRelay.tools.compactMap { $0["name"] as? String } == [
-            "look", "click", "type", "press", "scroll", "drag", "open", "screenshot", "stop",
+            "look", "click", "type", "press", "scroll", "drag", "open", "screenshot", "stop", "say", "status",
         ])
     }
 

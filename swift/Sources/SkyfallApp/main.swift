@@ -44,6 +44,7 @@ var realCheckWav: String? = nil
 var requestText: String? = nil
 var logEvents = false
 var allowCapture = false
+var autonomousSandbox = ProcessInfo.processInfo.environment["FREEFALL_SANDBOX"] == "1"
 var darkAppearance = false
 var lightAppearance = false
 var onboardingAutopilot = false
@@ -59,6 +60,9 @@ while index < arguments.count {
     case "--log-events":
         logEvents = true
     case "--allow-capture":
+        allowCapture = true
+    case "--autonomous-sandbox":
+        autonomousSandbox = true
         allowCapture = true
     case "--dark":
         darkAppearance = true
@@ -196,7 +200,7 @@ app.setActivationPolicy(.accessory)
 let delegate = AppDelegate(
     demo: demoMode, focusTest: focusTest,
     logEvents: logEvents, requestText: requestText,
-    allowCapture: allowCapture, darkAppearance: darkAppearance, lightAppearance: lightAppearance,
+    allowCapture: allowCapture, autonomousSandbox: autonomousSandbox, darkAppearance: darkAppearance, lightAppearance: lightAppearance,
     autopilot: onboardingAutopilot, l10n: l10n
 )
 app.delegate = delegate

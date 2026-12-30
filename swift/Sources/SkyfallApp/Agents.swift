@@ -138,6 +138,17 @@ final class AgentsModel: ObservableObject {
                 call.app.map { String($0.prefix(40)) } ?? l10n.string("agents.front", table: .settings)
             )
         case .open: l10n.format("agents.open", table: .settings, String((call.app ?? call.url ?? "").prefix(60)))
+        case .say: "Thought: \(String((call.text ?? "").prefix(60)))"
+        case .status: "HUD: \((call.state ?? "AWAKE").uppercased())"
+        case .notify: "Notify: \(call.direction ?? "dismiss")"
+        case .human_type: "Typing live (\((call.text ?? "").count) chars)"
+        case .vision_look: "Looking visually (SoM)"
+        case .click_xy: "Click xy"
+        case .double_click_xy: "Double-click xy"
+        case .right_click_xy: "Right-click xy"
+        case .hover_xy: "Hover xy"
+        case .drag_xy: "Drag xy"
+        case .capture_audio: "Listening to system audio"
         case .stop, .connect: ""
         }
     }
